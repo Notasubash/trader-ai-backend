@@ -1,92 +1,111 @@
-from collections import defaultdict
+from universe import get_universe
+from cache_data import get_stock_data_cached
+from analysis import analyze_stock
+from sector_map import SECTOR_MAP
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
-def allocate_portfolio(
-    opportunities,
-    total_capital,
-    max_trades=5,
-    max_capital_per_trade_pct=20
-):
-    """
-    Portfolio Allocation Engine
+def process_symbol(symbol, capital, max_loss_per_trade,
+                   min_score, min_rr, only_strong_rs):
 
-    Features:
-    - Max number of trades
-    - Max capital per trade (%)
-    - Sector exposure calculation
-    - Portfolio risk summary
-    """
+    try:
+        df = get_stock_data_cached(symbol)
 
-    # Sort opportunities by score (highest first)
-    opportunities = sorted(opportunities, key=lambda x: x["score"], reverse=True)
+        if df is None or df.empty or len(df) < 100:
+            return None
 
-    selected_trades = []
-    used_capital = 0
+        analysis = analyze_stock(df, symbol)
 
-    # Maximum capital allowed per trade
-    max_capital_per_trade = total_capital * (max_capital_per_trade_pct / 100)
+        # ===== Basic Filters =====
+        if analysis["score"] < min_score:
+            return None
 
-    # Sector tracking
-    sector_usage = defaultdict(float)
+        if only_strong_rs and analysis["relative_strength"] != "Strong":
+            return None
 
-    for trade in opportunities:
+        entry = analysis["entry"]
+        risk_per_share = analysis["risk_per_share"]
 
-        # Stop if max trades reached
-        if len(selected_trades) >= max_trades:
-            break
+        if risk_per_share <= 0:
+            return None
 
-        required_capital = trade["capital_required"]
-        sector = trade.get("sector", "OTHER")
+        # ===== Position sizing (risk based) =====
+        quantity = int(max_loss_per_trade / risk_per_share)
+        if quantity <= 0:
+            return None
 
-        # Skip if trade exceeds per-trade capital limit
-        if required_capital > max_capital_per_trade:
-            continue
+        capital_required = quantity * entry
+        if capital_required > capital:
+            return None
 
-        # Skip if total capital exceeded
-        if used_capital + required_capital > total_capital:
-            continue
+        # ===== Trade Quality Metrics =====
+        risk_amount = quantity * risk_per_share
+        reward_amount = quantity * (analysis["tp1"] - entry)
+        rr_ratio = reward_amount / risk_amount if risk_amount > 0 else 0
 
-        # Accept trade
-        selected_trades.append(trade)
-        used_capital += required_capital
-        sector_usage[sector] += required_capital
+        if rr_ratio < min_rr:
+            return None
 
-    remaining_capital = total_capital - used_capital
+        sector_name = SECTOR_MAP.get(symbol, "OTHER")
 
-    # ============================
-    # Sector Exposure (% of used capital)
-    # ============================
-    if used_capital > 0:
-        sector_exposure_pct = {
-            sector: round((amount / used_capital) * 100, 2)
-            for sector, amount in sector_usage.items()
+        return {
+            "symbol": symbol,
+            "sector": sector_name,
+            "score": analysis["score"],
+            "trend": analysis["trend"],
+            "relative_strength": analysis["relative_strength"],
+            "sector_strength": analysis["sector_strength"],
+            "confidence": analysis["confidence"],
+            "entry": entry,
+            "stop_loss": analysis["stop_loss"],
+            "tp1": analysis["tp1"],
+            "tp2": analysis["tp2"],
+            "risk_per_share": risk_per_share,
+            "quantity": quantity,
+            "capital_required": round(capital_required, 2),
+            "risk_amount": round(risk_amount, 2),
+            "reward_amount": round(reward_amount, 2),
+            "rr_ratio": round(rr_ratio, 2)
         }
-    else:
-        sector_exposure_pct = {}
 
-    # ============================
-    # Portfolio Risk Summary
-    # ============================
-    total_risk = sum(t.get("risk_amount", 0) for t in selected_trades)
-    total_reward = sum(t.get("reward_amount", 0) for t in selected_trades)
+    except Exception:
+        return None
 
-    portfolio_rr = total_reward / total_risk if total_risk > 0 else 0
-    risk_percent = (total_risk / total_capital) * 100 if total_capital > 0 else 0
 
-    return {
-        "total_trades": len(selected_trades),
-        "capital_used": round(used_capital, 2),
-        "capital_remaining": round(remaining_capital, 2),
+def scan_market(capital,
+                risk_percent,
+                index_name,
+                min_score=70,
+                min_rr=1.5,
+                only_strong_rs=False):
 
-        # Portfolio Risk Metrics
-        "total_risk_value": round(total_risk, 2),
-        "total_risk_percent": round(risk_percent, 2),
-        "total_reward_value": round(total_reward, 2),
-        "portfolio_rr": round(portfolio_rr, 2),
+    symbols = get_universe(index_name)
+    results = []
 
-        # Sector Exposure
-        "sector_exposure_value": dict(sector_usage),
-        "sector_exposure_percent": sector_exposure_pct,
+    max_loss_per_trade = capital * (risk_percent / 100)
 
-        "selected_trades": selected_trades
-    }
+    max_workers = 6  # safe for Yahoo
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [
+            executor.submit(
+                process_symbol,
+                symbol,
+                capital,
+                max_loss_per_trade,
+                min_score,
+                min_rr,
+                only_strong_rs
+            )
+            for symbol in symbols
+        ]
+
+        for future in as_completed(futures):
+            result = future.result()
+            if result:
+                results.append(result)
+
+    results = sorted(results, key=lambda x: x["score"], reverse=True)
+
+    return results[:20]
